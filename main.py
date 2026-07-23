@@ -522,7 +522,8 @@ def connect_to_router(
             timeout=15,
         )
         if resp.status_code != 200:
-            print(f"  ✗ 9router tidak merespons (kode {resp.status_code})")
+            err_msg = resp.text[:120] if resp.text else "No response body"
+            print(f"  ✗ 9router tidak merespons (kode {resp.status_code}): {err_msg}")
             return False
         data = resp.json()
     except Exception as e:
