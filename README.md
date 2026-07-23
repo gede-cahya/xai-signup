@@ -33,8 +33,8 @@ Automation script untuk registrasi akun xAI Console secara otomatis via API & Ca
 
 1. **Clone Repository**:
    ```bash
-   git clone https://github.com/TajAlasfiyaa/v01.git
-   cd v01
+   git clone https://github.com/gede-cahya/xai-signup.git
+   cd xai-signup
    ```
 
 2. **Buat Virtual Environment & Install Dependensi**:
