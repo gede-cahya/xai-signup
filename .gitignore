@@ -1,0 +1,24 @@
+# Accounts and sensitive output files
+accounts.txt
+*.log
+
+# Virtual Environment
+.venv/
+venv/
+ENV/
+env/
+
+# Python Cache
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.pytest_cache/
+
+# Screenshots / Temporary files
+*.png
+/tmp/
+
+# Environment / Secrets
+.env
+.env.local
