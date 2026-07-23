@@ -472,28 +472,35 @@ from pathlib import Path
 
 
 def get_9router_auth_token() -> str:
-    """Generate dynamic JWT auth token for local 9router using ~/.9router/jwt-secret."""
-    secret_path = Path.home() / ".9router" / "jwt-secret"
-    if secret_path.exists():
-        try:
-            secret = secret_path.read_text().strip()
-            header = {"alg": "HS256", "typ": "JWT"}
-            payload = {
-                "authenticated": True,
-                "iat": int(time.time()),
-                "exp": int(time.time()) + 86400 * 365,
-            }
+    """Generate dynamic JWT auth token for local 9router using ~/.9router/jwt-secret or Windows %APPDATA%."""
+    possible_paths = [
+        Path.home() / ".9router" / "jwt-secret",
+        Path.home() / "AppData" / "Roaming" / "9router" / "jwt-secret",
+        Path.home() / "AppData" / "Local" / "9router" / "jwt-secret",
+    ]
+    for secret_path in possible_paths:
+        if secret_path.exists():
+            try:
+                secret = secret_path.read_text().strip()
+                if not secret:
+                    continue
+                header = {"alg": "HS256", "typ": "JWT"}
+                payload = {
+                    "authenticated": True,
+                    "iat": int(time.time()),
+                    "exp": int(time.time()) + 86400 * 365,
+                }
 
-            def b64url(data: bytes) -> str:
-                return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
+                def b64url(data: bytes) -> str:
+                    return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
 
-            header_b64 = b64url(json.dumps(header).encode())
-            payload_b64 = b64url(json.dumps(payload).encode())
-            sig_input = f"{header_b64}.{payload_b64}".encode()
-            sig = hmac.new(secret.encode(), sig_input, hashlib.sha256).digest()
-            return f"{header_b64}.{payload_b64}.{b64url(sig)}"
-        except Exception:
-            pass
+                header_b64 = b64url(json.dumps(header).encode())
+                payload_b64 = b64url(json.dumps(payload).encode())
+                sig_input = f"{header_b64}.{payload_b64}".encode()
+                sig = hmac.new(secret.encode(), sig_input, hashlib.sha256).digest()
+                return f"{header_b64}.{payload_b64}.{b64url(sig)}"
+            except Exception:
+                pass
     return ROUTER_AUTH_TOKEN
 
 
