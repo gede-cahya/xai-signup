@@ -564,83 +564,180 @@ def get_9router_auth_token() -> str:
     return ROUTER_AUTH_TOKEN
 
 
+def _session_cookie(session: cffi_requests.Session, name: str) -> str | None:
+    """Read cookie value from curl_cffi/requests session across jar shapes."""
+    try:
+        jar = getattr(session.cookies, "jar", None)
+        if jar is not None:
+            for c in jar:
+                if getattr(c, "name", None) == name and getattr(c, "value", None):
+                    return c.value
+    except Exception:
+        pass
+    try:
+        val = session.cookies.get(name)
+        if val:
+            return val
+    except Exception:
+        pass
+    try:
+        for c in session.cookies:
+            if getattr(c, "name", None) == name and getattr(c, "value", None):
+                return c.value
+    except Exception:
+        pass
+    return None
+
+
 def connect_to_router(
     session: cffi_requests.Session,
     router_base: str = ROUTER_BASE,
     router_token: str = ROUTER_AUTH_TOKEN,
     proxy: str | None = None,
+    principal_id: str | None = None,
 ) -> bool:
-    """Authorize new xAI account to 9router — pure API, no browser needed."""
+    """Authorize new xAI account to 9router via pure device-code API (no browser/CSP)."""
     print("\n[+] Menghubungkan akun ke 9router...")
     if router_token == ROUTER_AUTH_TOKEN:
         router_token = get_9router_auth_token()
+    if not router_token:
+        print("  ✗ JWT 9router kosong (cek ~/.9router/jwt-secret)")
+        return False
+
+    sso_cookie = _session_cookie(session, "sso")
+    sso_rw_cookie = _session_cookie(session, "sso-rw")
+    if not sso_cookie:
+        print("  ✗ Cookie SSO tidak ditemukan di session (create-account belum login?)")
+        return False
+
+    # Ensure cookies present for auth.x.ai host as well
+    try:
+        session.cookies.set("sso", sso_cookie, domain=".x.ai", path="/")
+        if sso_rw_cookie:
+            session.cookies.set("sso-rw", sso_rw_cookie, domain=".x.ai", path="/")
+    except Exception:
+        pass
+
+    # Step 1: device code from 9router
     try:
         resp = std_requests.get(
-            f"{router_base}/api/oauth/grok-cli/device-code",
+            f"{router_base.rstrip('/')}/api/oauth/grok-cli/device-code",
             cookies={"auth_token": router_token},
             headers={"Accept": "*/*"},
             timeout=15,
         )
         if resp.status_code != 200:
-            err_msg = resp.text[:120] if resp.text else "No response body"
-            print(f"  ✗ 9router tidak merespons (kode {resp.status_code}): {err_msg}")
+            err_msg = resp.text[:200] if resp.text else "No response body"
+            print(f"  ✗ 9router device-code gagal ({resp.status_code}): {err_msg}")
             return False
         data = resp.json()
     except Exception as e:
         print(f"  ✗ 9router tidak dapat dijangkau: {e}")
         return False
 
-    verify_url = data.get("verification_uri_complete") or data.get("verificationUriComplete")
     device_code = data.get("device_code") or data.get("deviceCode")
     code_verifier = data.get("codeVerifier") or data.get("code_verifier")
     user_code = data.get("user_code") or data.get("userCode")
+    if not device_code or not user_code or not code_verifier:
+        print(f"  ✗ 9router response tidak lengkap: {data}")
+        return False
+
     auth_headers = {
+        "accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
         "content-type": "application/x-www-form-urlencoded",
         "origin": "https://accounts.x.ai",
         "referer": f"https://accounts.x.ai/oauth2/device?user_code={user_code}",
+        "sec-fetch-dest": "document",
+        "sec-fetch-mode": "navigate",
+        "sec-fetch-site": "same-site",
     }
 
-    # Step 1: verify (Continue button)
+    # Step 2: verify (Continue)
     try:
         r1 = session.post(
             "https://auth.x.ai/oauth2/device/verify",
-            data=f"user_code={user_code}",
+            data=f"user_code={quote(user_code)}",
             headers=auth_headers,
             timeout=20,
             allow_redirects=True,
         )
+        print(f"  · verify: {r1.status_code}")
     except Exception as e:
-        print(f"  ✗ Gagal menghubungkan (langkah 1): {e}")
+        print(f"  ✗ Gagal verify device code: {e}")
         return False
 
-    # Step 2: approve (Allow button)
+    # Step 3: approve (Allow)
+    principal = (principal_id or "").strip()
+    approve_body = (
+        f"user_code={quote(user_code)}"
+        f"&action=allow"
+        f"&principal_type=User"
+        f"&principal_id={quote(principal)}"
+    )
     auth_headers["referer"] = f"https://accounts.x.ai/oauth2/device/consent?user_code={user_code}"
     try:
         r2 = session.post(
             "https://auth.x.ai/oauth2/device/approve",
-            data=f"user_code={user_code}&action=allow&principal_type=User&principal_id=",
+            data=approve_body,
             headers=auth_headers,
             timeout=20,
             allow_redirects=True,
         )
+        print(f"  · approve: {r2.status_code}")
     except Exception as e:
-        print(f"  ✗ Gagal menghubungkan (langkah 2): {e}")
+        print(f"  ✗ Gagal approve device code: {e}")
         return False
 
-    # Step 3: poll 9router
-    poll_resp = std_requests.post(
-        f"{router_base}/api/oauth/grok-cli/poll",
-        json={"deviceCode": device_code, "codeVerifier": code_verifier, "extraData": None},
-        cookies={"auth_token": router_token},
-        headers={"Accept": "*/*", "Content-Type": "application/json"},
-        timeout=15,
-    )
-    if poll_resp.status_code == 200:
-        print("  ✓ Akun berhasil terhubung ke 9router!")
-        return True
-    else:
-        print(f"  ✗ Koneksi 9router gagal: {poll_resp.text[:200]}")
-        return False
+    # Step 4: poll 9router (pending/slow_down retries)
+    poll_payload = {
+        "deviceCode": device_code,
+        "codeVerifier": code_verifier,
+        "extraData": None,
+    }
+    poll_headers = {"Accept": "*/*", "Content-Type": "application/json"}
+    poll_cookies = {"auth_token": router_token}
+
+    for attempt in range(12):
+        try:
+            poll_resp = std_requests.post(
+                f"{router_base.rstrip('/')}/api/oauth/grok-cli/poll",
+                json=poll_payload,
+                cookies=poll_cookies,
+                headers=poll_headers,
+                timeout=20,
+            )
+            try:
+                poll_data = poll_resp.json()
+            except Exception:
+                print(f"  ✗ Poll non-JSON ({poll_resp.status_code}): {poll_resp.text[:200]}")
+                return False
+
+            if poll_data.get("success"):
+                print("  ✓ Akun berhasil terhubung ke 9router!")
+                return True
+
+            err = str(poll_data.get("error") or "")
+            pending = bool(poll_data.get("pending")) or err in {
+                "authorization_pending",
+                "slow_down",
+            }
+            if pending:
+                wait = 5 if err == "slow_down" else 2
+                print(f"  · poll pending ({attempt+1}/12): {err or 'authorization_pending'}")
+                time.sleep(wait)
+                continue
+
+            print(f"  ✗ Koneksi 9router gagal: {poll_data}")
+            return False
+        except Exception as e:
+            print(f"  ✗ Poll error: {e}")
+            if attempt < 11:
+                time.sleep(2)
+                continue
+            return False
+
+    print("  ✗ Koneksi 9router gagal: timeout poll")
+    return False
 
 
 import threading as _threading
@@ -760,6 +857,24 @@ def register_one(args, worker_id: int = 0) -> bool:
         uid = "-"
     _safe_print(f"{prefix}  [4/4] ✅ Akun berhasil dibuat!")
 
+    # Normalize auth cookies to .x.ai so device approve works on auth.x.ai
+    try:
+        jar = getattr(session.cookies, "jar", session.cookies)
+        pairs = []
+        for c in jar:
+            name = getattr(c, "name", None)
+            value = getattr(c, "value", None)
+            if name and value:
+                pairs.append((name, value))
+        for name, value in pairs:
+            if name in {"sso", "sso-rw"} or name.startswith("sso"):
+                try:
+                    session.cookies.set(name, value, domain=".x.ai", path="/")
+                except Exception:
+                    pass
+    except Exception:
+        pass
+
     # 6) 9router
     router_status = "-"
     if args.router:
@@ -768,6 +883,7 @@ def register_one(args, worker_id: int = 0) -> bool:
             router_base=args.router_base,
             router_token=args.router_token,
             proxy=args.proxy,
+            principal_id=None if uid == "-" else uid,
         )
         router_status = "connected" if ok else "failed"
 
