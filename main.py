@@ -316,12 +316,19 @@ def solve_turnstile_camoufox(
     proxy: str | None = None,
     timeout_ms: int = 60_000,
 ) -> str:
-    """Solve Turnstile using camoufox headless browser (no external API needed)."""
+    """Solve Turnstile using camoufox.
+
+    CSP blocks page.evaluate/wait_for_function, so we:
+    1) serve a minimal same-origin HTML page (route fulfill) with Turnstile explicit render
+    2) read token from DOM via locator (no eval)
+    Never intercept challenges.cloudflare.com iframe documents.
+    """
+    from urllib.parse import urlparse
     from camoufox.sync_api import Camoufox
 
+    prefs: dict = {"security.csp.enable": False}
     launch_kw: dict = {"headless": True}
     if proxy:
-        from urllib.parse import urlparse
         p = urlparse(proxy)
         pcfg: dict = {"server": f"{p.scheme}://{p.hostname}:{p.port}"}
         if p.username:
@@ -330,34 +337,87 @@ def solve_turnstile_camoufox(
             pcfg["password"] = p.password
         launch_kw["proxy"] = pcfg
         launch_kw["geoip"] = True
+        launch_kw["firefox_user_prefs"] = prefs
     else:
-        launch_kw["firefox_user_prefs"] = {"network.proxy.type": 0}
+        prefs["network.proxy.type"] = 0
+        launch_kw["firefox_user_prefs"] = prefs
+
+    parsed = urlparse(page_url)
+    origin = f"{parsed.scheme}://{parsed.netloc}"
+    # Same-origin path so sitekey domain checks pass; route will fulfill this URL.
+    solve_url = f"{origin}/__xai_turnstile_solve"
+
+    page_html = f"""<!doctype html>
+<html><head><meta charset="utf-8"><title>ts</title>
+<script src="https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit" async></script>
+</head><body>
+<div id="xai-ts-token"></div>
+<div id="xai-ts-error"></div>
+<div id="cf-widget"></div>
+<script>
+(function(){{
+  function write(id,v){{ var el=document.getElementById(id); if(el) el.textContent=v||''; }}
+  function boot(){{
+    if(!window.turnstile){{ setTimeout(boot,150); return; }}
+    try {{
+      window.turnstile.render('#cf-widget', {{
+        sitekey: '{sitekey}',
+        callback: function(t){{ write('xai-ts-token', t); }},
+        'error-callback': function(){{ write('xai-ts-error','turnstile error-callback'); }},
+        'expired-callback': function(){{ write('xai-ts-error','turnstile expired'); }}
+      }});
+      setTimeout(function(){{
+        if(!document.getElementById('xai-ts-token').textContent)
+          write('xai-ts-error','turnstile timeout');
+      }}, {int(timeout_ms)});
+    }} catch(e){{ write('xai-ts-error', String(e && e.message ? e.message : e)); }}
+  }}
+  boot();
+}})();
+</script>
+</body></html>"""
 
     token = None
     try:
         with Camoufox(**launch_kw) as browser:
             page = browser.new_page()
-            page.goto(page_url, wait_until="domcontentloaded", timeout=30_000)
-            page.wait_for_function(
-                "typeof window.turnstile !== 'undefined'",
-                timeout=20_000,
-            )
-            js = f"""() => new Promise((resolve, reject) => {{
-                const div = document.createElement('div');
-                div.style.display = 'none';
-                document.body.appendChild(div);
-                window.turnstile.render(div, {{
-                    sitekey: '{sitekey}',
-                    callback: (t) => resolve(t),
-                    'error-callback': () => reject(new Error('turnstile error-callback')),
-                    'expired-callback': () => reject(new Error('turnstile expired')),
-                }});
-                setTimeout(() => reject(new Error('turnstile timeout')), {timeout_ms});
-            }})"""
-            token = page.evaluate(js)
+
+            def _on_route(route):
+                req = route.request
+                # Only fulfill our solver page; never touch CF challenge iframes.
+                if req.url.startswith(solve_url) or req.url.rstrip("/") == solve_url:
+                    route.fulfill(
+                        status=200,
+                        content_type="text/html; charset=utf-8",
+                        body=page_html,
+                    )
+                    return
+                route.continue_()
+
+            page.route("**/*", _on_route)
+            page.goto(solve_url, wait_until="domcontentloaded", timeout=30_000)
+
+            deadline = time.time() + max(timeout_ms / 1000.0, 30)
+            while time.time() < deadline:
+                try:
+                    t = (page.locator("#xai-ts-token").first.text_content() or "").strip()
+                    if t and len(t) >= 40:
+                        token = t
+                        break
+                    err = (page.locator("#xai-ts-error").first.text_content() or "").strip()
+                    if err and err != "turnstile timeout":
+                        # keep waiting through soft errors; hard stop only on explicit fail
+                        if "error-callback" in err or "expired" in err:
+                            raise RuntimeError(err)
+                    if err == "turnstile timeout":
+                        raise RuntimeError(err)
+                except RuntimeError:
+                    raise
+                except Exception:
+                    pass
+                time.sleep(0.4)
     except Exception as e:
         if proxy and ("PROXY" in str(e).upper() or "REFUSED" in str(e).upper()):
-            # Fall back to direct connection without proxy
             return solve_turnstile_camoufox(
                 sitekey=sitekey, page_url=page_url, proxy=None, timeout_ms=timeout_ms
             )
